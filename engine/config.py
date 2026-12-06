@@ -112,6 +112,16 @@ class ComponentDetectionConfig:
     canny_low: int = 40
     canny_high: int = 115
 
+    # Fragment-aware evaluation & aggregation
+    min_fragment_area_px: int = 12
+    fragment_majority_weight: float = 0.70
+    fragment_major_disagree_weight: float = 0.35
+
+    # Bolt-vs-empty-hole discrimination (general structural cues)
+    hole_max_grad_ncc: float = 0.28
+    hole_max_core_grad: float = 0.32
+    hole_max_fused_score: float = 0.42
+
 
 class ComponentStatus(str, Enum):
     """Five-state verification status for each CAD-mapped component."""

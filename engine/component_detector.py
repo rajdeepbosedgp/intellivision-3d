@@ -1,4 +1,4 @@
-"""Explainable component-level presence verification engine for INTELLIVISION 3D."""
+"""Explainable fragment-aware component presence verification engine for INTELLIVISION 3D."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from engine.cad_parser import AssemblyManifest, ComponentRecord
+from engine.cad_parser import AssemblyManifest
 from engine.config import (
     DEFAULT_FAMILY_PARAMS,
     PROJECT_NAME,
@@ -33,13 +33,14 @@ from engine.registration import RegistrationResult
 from engine.spatial_analysis import (
     WarpedComponentGeometry,
     compute_local_displacement,
-    warp_component_to_target,
+    extract_component_fragments,
+    warp_binary_mask_to_target,
 )
 
 
 @dataclass
 class SignalBreakdown:
-    """Individual and fused visual evidence scores for one component."""
+    """Individual and fused visual evidence scores for a fragment or component."""
 
     grad_ncc: float
     edge_support: float
@@ -48,11 +49,13 @@ class SignalBreakdown:
     fused_score: float
     signal_spread: float
     competing_peak_ratio: float
+    core_grad_energy: float = 0.0
+    hole_likelihood: float = 0.0
 
 
 @dataclass
 class VisibilityAssessment:
-    """Observability check for a component's expected real-image region."""
+    """Observability check for a component or fragment's expected real-image region."""
 
     in_bounds_fraction: float
     glare_fraction: float
@@ -60,6 +63,45 @@ class VisibilityAssessment:
     observability_score: float
     is_observable: bool
     notes: str
+
+
+@dataclass
+class FragmentInspectionResult:
+    """Inspection result for a single connected fragment of a CAD component."""
+
+    fragment_id: str
+    fragment_index: int
+    cad_area: int
+    area_weight: float
+    status: ComponentStatus
+    signals: Optional[SignalBreakdown]
+    detection_confidence: float
+    expected_bbox: Tuple[int, int, int, int]
+    expected_centroid: Tuple[float, float]
+    detected_centroid: Optional[Tuple[float, float]]
+    local_displacement_px: Optional[float]
+    visibility: Optional[VisibilityAssessment]
+    diagnostic_explanation: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize fragment result to JSON-compatible dict."""
+        d = asdict(self)
+        d["status"] = self.status.value
+        d["area_weight"] = round(self.area_weight, 4)
+        d["detection_confidence"] = round(self.detection_confidence, 4)
+        d["expected_bbox"] = list(self.expected_bbox)
+        d["expected_centroid"] = [round(self.expected_centroid[0], 2), round(self.expected_centroid[1], 2)]
+        if self.detected_centroid is not None:
+            d["detected_centroid"] = [round(self.detected_centroid[0], 2), round(self.detected_centroid[1], 2)]
+        if self.local_displacement_px is not None:
+            d["local_displacement_px"] = round(self.local_displacement_px, 2)
+        if self.signals is not None:
+            for k, v in d["signals"].items():
+                d["signals"][k] = round(float(v), 4)
+        if self.visibility is not None:
+            for k in ("in_bounds_fraction", "glare_fraction", "shadow_fraction", "observability_score"):
+                d["visibility"][k] = round(float(d["visibility"][k]), 4)
+        return d
 
 
 @dataclass
@@ -81,6 +123,7 @@ class ComponentInspectionResult:
     normalized_displacement: Optional[float]
     visibility: Optional[VisibilityAssessment]
     diagnostic_explanation: str
+    fragments: List[FragmentInspectionResult] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to JSON-compatible dictionary."""
@@ -102,6 +145,7 @@ class ComponentInspectionResult:
         if self.visibility is not None:
             for k in ("in_bounds_fraction", "glare_fraction", "shadow_fraction", "observability_score"):
                 d["visibility"][k] = round(float(d["visibility"][k]), 4)
+        d["fragments"] = [f.to_dict() for f in self.fragments]
         return d
 
 
@@ -153,22 +197,19 @@ def _compute_hog_descriptor(gray_patch: np.ndarray, bins: int = 8) -> np.ndarray
     gx = cv2.Sobel(gray_patch, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray_patch, cv2.CV_32F, 0, 1, ksize=3)
     mag, ang = cv2.cartToPolar(gx, gy, angleInDegrees=True)
-    # Unsigned orientation [0, 180)
     ang = np.mod(ang, 180.0)
 
     h, w = gray_patch.shape[:2]
     mh, mw = max(1, h // 2), max(1, w // 2)
-    cells = [
-        (0, mh, 0, mw),
-        (0, mh, mw, w),
-        (mh, h, 0, mw),
-        (mh, h, mw, w),
-    ]
+    cells = [(0, mh, 0, mw), (0, mh, mw, w), (mh, h, 0, mw), (mh, h, mw, w)]
     hist_parts: List[np.ndarray] = []
     for y0, y1, x0, x1 in cells:
-        c_ang = ang[y0:y1, x0:x1].ravel()
-        c_mag = mag[y0:y1, x0:x1].ravel()
-        hist, _ = np.histogram(c_ang, bins=bins, range=(0.0, 180.0), weights=c_mag)
+        hist, _ = np.histogram(
+            ang[y0:y1, x0:x1].ravel(),
+            bins=bins,
+            range=(0.0, 180.0),
+            weights=mag[y0:y1, x0:x1].ravel(),
+        )
         hist_parts.append(hist.astype(np.float32))
 
     vec = np.concatenate(hist_parts)
@@ -229,15 +270,15 @@ def _local_search_and_score(
     real_gray: np.ndarray,
     real_sobel: np.ndarray,
     real_edges: np.ndarray,
+    family: ComponentFamily,
     family_params: FamilyVerificationParams,
     reg_status: RegistrationStatus,
     cfg: ComponentDetectionConfig,
 ) -> Tuple[SignalBreakdown, Tuple[int, int]]:
-    """Run bounded local search around expected bbox and compute 4 independent signals."""
+    """Run bounded local search around expected bbox and compute 4 signals + core/hole cues."""
     h_img, w_img = real_gray.shape[:2]
     bx, by, bw, bh = warped_geom.expected_bbox
 
-    # Pad template slightly to capture outer contour edge
     rim = 3
     tx0 = max(0, bx - rim)
     ty0 = max(0, by - rim)
@@ -283,7 +324,6 @@ def _local_search_and_score(
         best_dx = best_rx0 - tx0
         best_dy = best_ry0 - ty0
 
-        # Check for competing secondary peak at meaningful separation
         if res.shape[0] > 3 and res.shape[1] > 3 and max_val > 0.25:
             excl_r = max(5, int(0.45 * min(bw, bh)))
             res_sup = res.copy()
@@ -295,18 +335,13 @@ def _local_search_and_score(
             _, second_val, _, _ = cv2.minMaxLoc(res_sup)
             if second_val > 0.0:
                 competing_ratio = float(np.clip(second_val / max(1e-5, max_val), 0.0, 1.0))
-    else:
-        # Tiny or flat template: evaluate at zero shift
-        best_rx0, best_ry0 = tx0, ty0
 
-    # Shifted real ROI bounds
     rx0 = int(np.clip(tx0 + best_dx, 0, max(0, w_img - tw)))
     ry0 = int(np.clip(ty0 + best_dy, 0, max(0, h_img - th)))
     rx1, ry1 = min(w_img, rx0 + tw), min(h_img, ry0 + th)
     eff_w = min(tw, rx1 - rx0)
     eff_h = min(th, ry1 - ry0)
 
-    # Signal 2: Local edge support inside component mask (dilated)
     comp_mask_patch = warped_geom.expected_mask[ty0 : ty0 + eff_h, tx0 : tx0 + eff_w]
     dil_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     comp_mask_rim = cv2.dilate(comp_mask_patch, dil_k) > 0
@@ -322,15 +357,12 @@ def _local_search_and_score(
     if total_cad_e >= 8:
         edge_support = float(np.count_nonzero(cad_edge_patch & real_edge_dil)) / float(total_cad_e)
     else:
-        # Fallback if CAD component has very few Canny edges: use real edge presence in rim
         edge_support = float(np.clip(np.mean(real_edge_dil[comp_mask_rim]) * 2.5, 0.0, 1.0)) if np.any(comp_mask_rim) else 0.0
 
-    # Signal 3: HOG cosine similarity
     cad_hog = _compute_hog_descriptor(warped_cad_gray[ty0 : ty0 + eff_h, tx0 : tx0 + eff_w])
     real_hog = _compute_hog_descriptor(real_gray[ry0 : ry0 + eff_h, rx0 : rx0 + eff_w])
     hog_sim = float(np.clip(np.dot(cad_hog, real_hog), 0.0, 1.0))
 
-    # Signal 4: Local structural contrast / presence energy inside shifted component mask
     real_sobel_patch = real_sobel[ry0 : ry0 + eff_h, rx0 : rx0 + eff_w]
     real_gray_patch = real_gray[ry0 : ry0 + eff_h, rx0 : rx0 + eff_w]
     core_mask = comp_mask_patch > 0
@@ -342,11 +374,39 @@ def _local_search_and_score(
         gray_vals = real_gray_patch[core_mask]
         p90_grad = float(np.percentile(sobel_vals, 90))
         std_int = float(np.std(gray_vals))
-        grad_energy = float(np.clip(p90_grad / 85.0, 0.0, 1.0))
-        int_energy = float(np.clip(std_int / 28.0, 0.0, 1.0))
-        local_contrast = 0.65 * grad_energy + 0.35 * int_energy
+        local_contrast = 0.65 * float(np.clip(p90_grad / 85.0, 0.0, 1.0)) + 0.35 * float(np.clip(std_int / 28.0, 0.0, 1.0))
     else:
         local_contrast = 0.0
+
+    # Core-vs-rim & plate-context analysis for fastener-vs-empty-hole discrimination
+    erode_r = max(3, int(min(eff_w, eff_h) * 0.22))
+    erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_r * 2 + 1, erode_r * 2 + 1))
+    inner_core = cv2.erode(comp_mask_patch, erode_k) > 0
+    if np.count_nonzero(inner_core) < 9:
+        inner_core = core_mask
+
+    core_grad_energy = 0.0
+    if np.any(inner_core):
+        core_p90 = float(np.percentile(real_sobel_patch[inner_core], 90))
+        core_grad_energy = float(np.clip(core_p90 / 75.0, 0.0, 1.0))
+
+    hole_likelihood = 0.0
+    if family in (ComponentFamily.NUT_BOLT, ComponentFamily.WASHER) and np.any(inner_core):
+        # Surrounding plate ring outside component bbox
+        pad_p = max(8, max(eff_w, eff_h) // 3)
+        px0, py0 = max(0, rx0 - pad_p), max(0, ry0 - pad_p)
+        px1, py1 = min(w_img, rx0 + eff_w + pad_p), min(h_img, ry0 + eff_h + pad_p)
+        plate_patch = real_gray[py0:py1, px0:px1]
+        plate_med = float(np.median(plate_patch)) if plate_patch.size > 0 else float(np.mean(real_gray_patch))
+        core_mean = float(np.mean(real_gray_patch[inner_core]))
+        darker_core = float(np.clip((plate_med - core_mean) / 25.0, 0.0, 1.0))
+
+        # Empty mounting hole signature: circular rim edges present, but weak bolt-head NCC
+        # and flat/darker core lacking hex-head facets/highlights.
+        weak_ncc = float(np.clip((0.40 - grad_ncc) / 0.25, 0.0, 1.0))
+        flat_core = float(np.clip((0.45 - core_grad_energy) / 0.28, 0.0, 1.0))
+        rim_present = 1.0 if 0.15 <= edge_support <= 0.50 else 0.35
+        hole_likelihood = float(np.clip((0.40 * weak_ncc + 0.40 * flat_core + 0.20 * darker_core) * rim_present, 0.0, 1.0))
 
     fused = (
         family_params.w_grad_ncc * grad_ncc
@@ -365,8 +425,195 @@ def _local_search_and_score(
         fused_score=float(np.clip(fused, 0.0, 1.0)),
         signal_spread=spread,
         competing_peak_ratio=competing_ratio,
+        core_grad_energy=core_grad_energy,
+        hole_likelihood=hole_likelihood,
     )
     return signals, (best_dx, best_dy)
+
+
+def _classify_signals(
+    signals: SignalBreakdown,
+    vis: VisibilityAssessment,
+    reg_status: RegistrationStatus,
+    cfg: ComponentDetectionConfig,
+) -> Tuple[ComponentStatus, float, str]:
+    """Classify a single fragment or unfragmented region into PRESENT/MISSING/UNCERTAIN."""
+    present_thresh = cfg.present_threshold
+    if reg_status == RegistrationStatus.LOW_CONFIDENCE:
+        present_thresh += cfg.low_conf_reg_present_margin
+
+    ambiguous_match = signals.competing_peak_ratio >= cfg.competing_peak_ratio_threshold
+    conflicting = signals.signal_spread >= cfg.conflict_spread_threshold
+
+    if signals.fused_score >= present_thresh and not (ambiguous_match and signals.fused_score < present_thresh + 0.10):
+        conf = float(np.clip(signals.fused_score * vis.observability_score, 0.0, 1.0))
+        msg = (
+            f"PRESENT (fused={signals.fused_score:.2f} >= {present_thresh:.2f}): "
+            f"NCC={signals.grad_ncc:.2f}, Edge={signals.edge_support:.2f}, "
+            f"HOG={signals.hog_similarity:.2f}, Cnt={signals.local_contrast:.2f}."
+        )
+        return ComponentStatus.PRESENT, conf, msg
+
+    if (
+        reg_status == RegistrationStatus.SUCCESS
+        and signals.fused_score <= cfg.missing_threshold
+        and signals.grad_ncc <= 0.45
+        and signals.edge_support <= cfg.missing_max_edge_support
+        and signals.local_contrast <= cfg.missing_max_contrast
+    ):
+        conf = float(np.clip((1.0 - signals.fused_score) * vis.observability_score, 0.0, 1.0))
+        msg = (
+            f"MISSING (fused={signals.fused_score:.2f} <= {cfg.missing_threshold:.2f}): "
+            f"low edge ({signals.edge_support:.2f}) & structural contrast ({signals.local_contrast:.2f})."
+        )
+        return ComponentStatus.MISSING, conf, msg
+
+    # Empty mounting-hole discrimination for fasteners
+    if (
+        reg_status == RegistrationStatus.SUCCESS
+        and signals.hole_likelihood >= 0.55
+        and signals.grad_ncc <= cfg.hole_max_grad_ncc
+        and signals.core_grad_energy <= cfg.hole_max_core_grad
+        and signals.fused_score <= cfg.hole_max_fused_score
+    ):
+        conf = float(np.clip((0.5 * (1.0 - signals.fused_score) + 0.5 * signals.hole_likelihood) * vis.observability_score, 0.0, 1.0))
+        msg = (
+            f"MISSING (EMPTY_HOLE_DETECTED: fused={signals.fused_score:.2f}, hole_like={signals.hole_likelihood:.2f}): "
+            f"rim edges ({signals.edge_support:.2f}) without fastener head relief "
+            f"(NCC={signals.grad_ncc:.2f}, core_grad={signals.core_grad_energy:.2f})."
+        )
+        return ComponentStatus.MISSING, conf, msg
+
+    why_parts: List[str] = [f"fused={signals.fused_score:.2f}"]
+    if reg_status == RegistrationStatus.LOW_CONFIDENCE:
+        why_parts.append("low_reg_conf")
+    if ambiguous_match:
+        why_parts.append(f"competing_peak={signals.competing_peak_ratio:.2f}")
+    if conflicting:
+        why_parts.append(f"signal_spread={signals.signal_spread:.2f}")
+    if signals.hole_likelihood > 0.30:
+        why_parts.append(f"hole_like={signals.hole_likelihood:.2f}")
+    conf = float(np.clip(signals.fused_score * vis.observability_score, 0.0, 1.0))
+    return ComponentStatus.UNCERTAIN, conf, "UNCERTAIN (" + ", ".join(why_parts) + ")."
+
+
+def _aggregate_fragment_results(
+    frag_results: List[FragmentInspectionResult],
+    cfg: ComponentDetectionConfig,
+) -> Tuple[ComponentStatus, Optional[SignalBreakdown], float, Tuple[int, int, int, int], Tuple[float, float], Optional[Tuple[float, float]], Optional[float], Optional[float], Optional[VisibilityAssessment], str]:
+    """Aggregate fragment-level outcomes into a single component-level decision."""
+    if len(frag_results) == 1:
+        f = frag_results[0]
+        disp, norm_disp = compute_local_displacement(f.expected_centroid, f.detected_centroid, f.expected_bbox)
+        return (
+            f.status,
+            f.signals,
+            f.detection_confidence,
+            f.expected_bbox,
+            f.expected_centroid,
+            f.detected_centroid,
+            disp,
+            norm_disp,
+            f.visibility,
+            f.diagnostic_explanation,
+        )
+
+    # Compute union bbox & weighted centroid across fragments for reporting
+    valid_boxes = [f.expected_bbox for f in frag_results if f.expected_bbox[2] > 0 and f.expected_bbox[3] > 0]
+    if valid_boxes:
+        x0 = min(b[0] for b in valid_boxes)
+        y0 = min(b[1] for b in valid_boxes)
+        x1 = max(b[0] + b[2] for b in valid_boxes)
+        y1 = max(b[1] + b[3] for b in valid_boxes)
+        union_bbox = (x0, y0, x1 - x0, y1 - y0)
+    else:
+        union_bbox = (0, 0, 0, 0)
+
+    exp_cx = sum(f.expected_centroid[0] * f.area_weight for f in frag_results)
+    exp_cy = sum(f.expected_centroid[1] * f.area_weight for f in frag_results)
+    exp_centroid = (exp_cx, exp_cy)
+
+    scored_frags = [f for f in frag_results if f.signals is not None and f.visibility is not None]
+    if not scored_frags:
+        return (
+            ComponentStatus.UNCERTAIN,
+            None,
+            0.0,
+            union_bbox,
+            exp_centroid,
+            None,
+            None,
+            None,
+            frag_results[0].visibility,
+            f"UNCERTAIN across {len(frag_results)} fragments: none reliably observable.",
+        )
+
+    w_sum = sum(f.area_weight for f in scored_frags)
+    norm_w = [f.area_weight / max(1e-6, w_sum) for f in scored_frags]
+
+    agg_signals = SignalBreakdown(
+        grad_ncc=sum(f.signals.grad_ncc * w for f, w in zip(scored_frags, norm_w)),
+        edge_support=sum(f.signals.edge_support * w for f, w in zip(scored_frags, norm_w)),
+        hog_similarity=sum(f.signals.hog_similarity * w for f, w in zip(scored_frags, norm_w)),
+        local_contrast=sum(f.signals.local_contrast * w for f, w in zip(scored_frags, norm_w)),
+        fused_score=sum(f.signals.fused_score * w for f, w in zip(scored_frags, norm_w)),
+        signal_spread=max(f.signals.signal_spread for f in scored_frags),
+        competing_peak_ratio=max(f.signals.competing_peak_ratio for f in scored_frags),
+        core_grad_energy=sum(f.signals.core_grad_energy * w for f, w in zip(scored_frags, norm_w)),
+        hole_likelihood=sum(f.signals.hole_likelihood * w for f, w in zip(scored_frags, norm_w)),
+    )
+
+    present_w = sum(f.area_weight for f in frag_results if f.status == ComponentStatus.PRESENT)
+    missing_w = sum(f.area_weight for f in frag_results if f.status == ComponentStatus.MISSING)
+    uncertain_w = sum(f.area_weight for f in frag_results if f.status == ComponentStatus.UNCERTAIN)
+    has_major_missing = any(
+        f.status == ComponentStatus.MISSING and f.area_weight >= cfg.fragment_major_disagree_weight
+        for f in frag_results
+    )
+    has_major_present = any(
+        f.status == ComponentStatus.PRESENT and f.area_weight >= cfg.fragment_major_disagree_weight
+        for f in frag_results
+    )
+
+    avg_obs = sum(f.visibility.observability_score * w for f, w in zip(scored_frags, norm_w))
+    agg_vis = VisibilityAssessment(
+        in_bounds_fraction=sum(f.visibility.in_bounds_fraction * w for f, w in zip(scored_frags, norm_w)),
+        glare_fraction=sum(f.visibility.glare_fraction * w for f, w in zip(scored_frags, norm_w)),
+        shadow_fraction=sum(f.visibility.shadow_fraction * w for f, w in zip(scored_frags, norm_w)),
+        observability_score=avg_obs,
+        is_observable=any(f.visibility.is_observable for f in scored_frags),
+        notes=f"aggregated_{len(frag_results)}_fragments",
+    )
+
+    det_frags = [f for f in scored_frags if f.detected_centroid is not None]
+    if det_frags:
+        dw_sum = sum(f.area_weight for f in det_frags)
+        det_c = (
+            sum(f.detected_centroid[0] * f.area_weight for f in det_frags) / max(1e-6, dw_sum),
+            sum(f.detected_centroid[1] * f.area_weight for f in det_frags) / max(1e-6, dw_sum),
+        )
+    else:
+        det_c = None
+
+    if present_w >= cfg.fragment_majority_weight and not has_major_missing:
+        status = ComponentStatus.PRESENT
+        conf = float(np.clip(agg_signals.fused_score * avg_obs, 0.0, 1.0))
+        msg = f"PRESENT ({len(frag_results)} fragments, present_w={present_w:.2f}, fused={agg_signals.fused_score:.2f})."
+    elif missing_w >= cfg.fragment_majority_weight and not has_major_present:
+        status = ComponentStatus.MISSING
+        conf = float(np.clip((1.0 - agg_signals.fused_score) * avg_obs, 0.0, 1.0))
+        msg = f"MISSING ({len(frag_results)} fragments, missing_w={missing_w:.2f}, fused={agg_signals.fused_score:.2f})."
+        det_c = None
+    else:
+        status = ComponentStatus.UNCERTAIN
+        conf = float(np.clip(agg_signals.fused_score * avg_obs, 0.0, 1.0))
+        msg = (
+            f"UNCERTAIN ({len(frag_results)} fragments: present_w={present_w:.2f}, "
+            f"missing_w={missing_w:.2f}, uncertain_w={uncertain_w:.2f})."
+        )
+
+    disp, norm_disp = compute_local_displacement(exp_centroid, det_c, union_bbox)
+    return status, agg_signals, conf, union_bbox, exp_centroid, det_c, disp, norm_disp, agg_vis, msg
 
 
 def _save_inspection_visuals(
@@ -388,43 +635,32 @@ def _save_inspection_visuals(
     for res in summary.components:
         if res.status == ComponentStatus.MASK_ANOMALY:
             continue
-        bx, by, bw, bh = res.expected_bbox
-        if bw <= 0 or bh <= 0:
-            continue
-        sx, sy, sw, sh = int(bx * scale), int(by * scale), int(bw * scale), int(bh * scale)
-        color = STATUS_COLORS_BGR[res.status]
-        cv2.rectangle(vis, (sx, sy), (sx + sw, sy + sh), color, 2)
 
-        ex, ey = int(res.expected_centroid[0] * scale), int(res.expected_centroid[1] * scale)
-        cv2.drawMarker(vis, (ex, ey), color, cv2.MARKER_CROSS, 10, 1, cv2.LINE_AA)
-        if res.detected_centroid is not None and res.status == ComponentStatus.PRESENT:
-            dx, dy = int(res.detected_centroid[0] * scale), int(res.detected_centroid[1] * scale)
-            cv2.circle(vis, (dx, dy), 4, color, -1)
+        # Draw fragment-level boxes when fragmented so wide union boxes don't clutter
+        items_to_draw = res.fragments if len(res.fragments) > 1 else [res]
+        for item in items_to_draw:
+            bx, by, bw, bh = item.expected_bbox
+            if bw <= 0 or bh <= 0:
+                continue
+            sx, sy, sw, sh = int(bx * scale), int(by * scale), int(bw * scale), int(bh * scale)
+            color = STATUS_COLORS_BGR[item.status]
+            cv2.rectangle(vis, (sx, sy), (sx + sw, sy + sh), color, 2)
 
-        label = f"#{res.stencil_value} {res.status.value[0]}"
-        cv2.putText(
-            vis,
-            label,
-            (sx, max(16, sy - 4)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.44,
-            (15, 15, 15),
-            2,
-            cv2.LINE_AA,
-        )
-        cv2.putText(
-            vis,
-            label,
-            (sx, max(16, sy - 4)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.44,
-            color,
-            1,
-            cv2.LINE_AA,
-        )
+            ex, ey = int(item.expected_centroid[0] * scale), int(item.expected_centroid[1] * scale)
+            cv2.drawMarker(vis, (ex, ey), color, cv2.MARKER_CROSS, 9, 1, cv2.LINE_AA)
+            if item.detected_centroid is not None and item.status == ComponentStatus.PRESENT:
+                dx, dy = int(item.detected_centroid[0] * scale), int(item.detected_centroid[1] * scale)
+                cv2.circle(vis, (dx, dy), 3, color, -1)
 
-    # Header + right-side compact legend
-    legend_w = 430
+            tag = (
+                f"#{res.stencil_value}.{item.fragment_index} {item.status.value[0]}"
+                if isinstance(item, FragmentInspectionResult)
+                else f"#{res.stencil_value} {res.status.value[0]}"
+            )
+            cv2.putText(vis, tag, (sx, max(16, sy - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (15, 15, 15), 2, cv2.LINE_AA)
+            cv2.putText(vis, tag, (sx, max(16, sy - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
+
+    legend_w = 435
     header_h = 84
     panel_h = max(dh, 40 + len(summary.components) * 22)
     canvas = np.full((header_h + panel_h, dw + legend_w, 3), (22, 25, 30), dtype=np.uint8)
@@ -458,30 +694,21 @@ def _save_inspection_visuals(
         col = STATUS_COLORS_BGR[res.status]
         cv2.rectangle(canvas, (dw + 14, y - 11), (dw + 28, y + 2), col, -1)
         conf_txt = f"{res.detection_confidence:.2f}" if res.status != ComponentStatus.MASK_ANOMALY else "N/A"
-        txt = f"#{res.stencil_value:02d} {res.name[:22]:22s} {res.status.value:12s} {conf_txt}"
-        cv2.putText(
-            canvas,
-            txt,
-            (dw + 36, y),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.39,
-            (225, 228, 235),
-            1,
-            cv2.LINE_AA,
-        )
+        frag_tag = f"[{len(res.fragments)}f]" if len(res.fragments) > 1 else ""
+        txt = f"#{res.stencil_value:02d} {res.name[:20]:20s} {frag_tag:4s} {res.status.value:12s} {conf_txt}"
+        cv2.putText(canvas, txt, (dw + 36, y), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (225, 228, 235), 1, cv2.LINE_AA)
 
     main_vis_path = output_dir / "component_inspection.png"
     cv2.imwrite(str(main_vis_path), canvas)
     artifacts["component_inspection"] = str(main_vis_path)
 
-    # Evidence cards for MISSING / UNCERTAIN / MASK_ANOMALY
     flagged = [
         r
         for r in summary.components
         if r.status in (ComponentStatus.MISSING, ComponentStatus.UNCERTAIN, ComponentStatus.MASK_ANOMALY)
     ]
     if flagged:
-        card_w, card_h = 520, 210
+        card_w, card_h = 540, 220
         cols = 2
         rows = math.ceil(len(flagged) / cols)
         sheet = np.full((52 + rows * card_h, cols * card_w, 3), (22, 25, 30), dtype=np.uint8)
@@ -524,14 +751,14 @@ def _save_inspection_visuals(
                     real_crop = cv2.resize(real_orig_bgr[ry0:ry1, rx0:rx1], (115, 115), interpolation=cv2.INTER_AREA)
                     card[12:127, 138:253] = real_crop
 
-            cv2.putText(card, f"#{res.stencil_value:02d} {res.name[:24]}", (266, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (240, 240, 240), 1, cv2.LINE_AA)
-            cv2.putText(card, f"Status: {res.status.value} ({res.detection_confidence:.2f})", (266, 54), cv2.FONT_HERSHEY_SIMPLEX, 0.44, col, 1, cv2.LINE_AA)
+            cv2.putText(card, f"#{res.stencil_value:02d} {res.name[:24]}", (266, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (240, 240, 240), 1, cv2.LINE_AA)
+            cv2.putText(card, f"Status: {res.status.value} ({res.detection_confidence:.2f})", (266, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.44, col, 1, cv2.LINE_AA)
             if res.signals is not None:
                 s = res.signals
-                cv2.putText(card, f"NCC:{s.grad_ncc:.2f} Edge:{s.edge_support:.2f}", (266, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (200, 210, 220), 1, cv2.LINE_AA)
-                cv2.putText(card, f"HOG:{s.hog_similarity:.2f} Cnt:{s.local_contrast:.2f}", (266, 102), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (200, 210, 220), 1, cv2.LINE_AA)
-                cv2.putText(card, f"Fused:{s.fused_score:.2f} Comp:{s.competing_peak_ratio:.2f}", (266, 124), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (200, 210, 220), 1, cv2.LINE_AA)
-            cv2.putText(card, res.diagnostic_explanation[:68], (12, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (185, 195, 205), 1, cv2.LINE_AA)
+                cv2.putText(card, f"NCC:{s.grad_ncc:.2f} Edge:{s.edge_support:.2f} HOG:{s.hog_similarity:.2f}", (266, 76), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (200, 210, 220), 1, cv2.LINE_AA)
+                cv2.putText(card, f"Cnt:{s.local_contrast:.2f} Core:{s.core_grad_energy:.2f} Hole:{s.hole_likelihood:.2f}", (266, 98), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (200, 210, 220), 1, cv2.LINE_AA)
+                cv2.putText(card, f"Fused:{s.fused_score:.2f} Frags:{len(res.fragments)}", (266, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (200, 210, 220), 1, cv2.LINE_AA)
+            cv2.putText(card, res.diagnostic_explanation[:72], (12, 162), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (185, 195, 205), 1, cv2.LINE_AA)
 
             sheet[y0 : y0 + ch, x0 : x0 + cw] = card
 
@@ -552,7 +779,7 @@ def verify_components(
     family_params_map: Optional[Dict[ComponentFamily, FamilyVerificationParams]] = None,
     output_dir: Optional[Path] = None,
 ) -> AssemblyInspectionSummary:
-    """Verify presence/absence of all CAD-mapped components in a real photograph."""
+    """Verify presence/absence of all CAD-mapped components with fragment-aware analysis."""
     cfg = config or ComponentDetectionConfig()
     fparams = family_params_map or DEFAULT_FAMILY_PARAMS
 
@@ -563,6 +790,7 @@ def verify_components(
     scale_r = min(1.0, float(cfg.max_working_dim) / float(max(h_r_orig, w_r_orig)))
     w_r_work = max(1, int(round(w_r_orig * scale_r)))
     h_r_work = max(1, int(round(h_r_orig * scale_r)))
+    inv_s = 1.0 / scale_r
 
     real_work_bgr = (
         cv2.resize(real_bgr_orig, (w_r_work, h_r_work), interpolation=cv2.INTER_AREA)
@@ -643,107 +871,96 @@ def verify_components(
             )
             continue
 
-        geom = warp_component_to_target(
-            comp, manifest.mask_array, H_cad_to_real_work, (h_r_work, w_r_work)
+        fragments = extract_component_fragments(
+            comp, manifest.mask_array, min_fragment_area_px=max(40, cfg.min_fragment_area_px)
         )
-        inv_s = 1.0 / scale_r
-        orig_bbox = (
-            int(round(geom.expected_bbox[0] * inv_s)),
-            int(round(geom.expected_bbox[1] * inv_s)),
-            int(round(geom.expected_bbox[2] * inv_s)),
-            int(round(geom.expected_bbox[3] * inv_s)),
-        )
-        orig_exp_centroid = (geom.expected_centroid[0] * inv_s, geom.expected_centroid[1] * inv_s)
+        params = fparams.get(comp.family, fparams[ComponentFamily.UNKNOWN])
+        frag_results: List[FragmentInspectionResult] = []
 
-        vis = _assess_visibility(real_work_hsv, geom.expected_mask, geom.in_bounds_fraction, cfg)
+        for frag in fragments:
+            geom = warp_binary_mask_to_target(
+                frag.cad_mask, frag.cad_centroid, H_cad_to_real_work, (h_r_work, w_r_work)
+            )
+            orig_bbox = (
+                int(round(geom.expected_bbox[0] * inv_s)),
+                int(round(geom.expected_bbox[1] * inv_s)),
+                int(round(geom.expected_bbox[2] * inv_s)),
+                int(round(geom.expected_bbox[3] * inv_s)),
+            )
+            orig_exp_c = (geom.expected_centroid[0] * inv_s, geom.expected_centroid[1] * inv_s)
+            vis = _assess_visibility(real_work_hsv, geom.expected_mask, geom.in_bounds_fraction, cfg)
 
-        if geom.is_empty_projection or not vis.is_observable:
-            results.append(
-                ComponentInspectionResult(
-                    component_id=comp.component_id,
-                    name=comp.name,
-                    stencil_value=comp.stencil_value,
-                    family=comp.family,
-                    connected_components=comp.connected_components,
-                    status=ComponentStatus.UNCERTAIN,
-                    signals=None,
-                    detection_confidence=0.0,
+            if geom.is_empty_projection or not vis.is_observable:
+                frag_results.append(
+                    FragmentInspectionResult(
+                        fragment_id=frag.fragment_id,
+                        fragment_index=frag.fragment_index,
+                        cad_area=frag.cad_area,
+                        area_weight=frag.area_weight,
+                        status=ComponentStatus.UNCERTAIN,
+                        signals=None,
+                        detection_confidence=0.0,
+                        expected_bbox=orig_bbox,
+                        expected_centroid=orig_exp_c,
+                        detected_centroid=None,
+                        local_displacement_px=None,
+                        visibility=vis,
+                        diagnostic_explanation=f"Fragment not observable ({vis.notes}).",
+                    )
+                )
+                continue
+
+            signals, (dx_w, dy_w) = _local_search_and_score(
+                warped_geom=geom,
+                warped_cad_gray=warped_cad_clahe,
+                warped_cad_sobel=warped_cad_sobel,
+                warped_cad_edges=warped_cad_edges,
+                real_gray=real_work_clahe,
+                real_sobel=real_work_sobel,
+                real_edges=real_work_edges,
+                family=comp.family,
+                family_params=params,
+                reg_status=registration.status,
+                cfg=cfg,
+            )
+
+            f_status, f_conf, f_msg = _classify_signals(signals, vis, registration.status, cfg)
+            det_c_orig = (
+                (geom.expected_centroid[0] + dx_w) * inv_s,
+                (geom.expected_centroid[1] + dy_w) * inv_s,
+            ) if f_status != ComponentStatus.MISSING else None
+            disp_px, _ = compute_local_displacement(orig_exp_c, det_c_orig, orig_bbox)
+
+            frag_results.append(
+                FragmentInspectionResult(
+                    fragment_id=frag.fragment_id,
+                    fragment_index=frag.fragment_index,
+                    cad_area=frag.cad_area,
+                    area_weight=frag.area_weight,
+                    status=f_status,
+                    signals=signals,
+                    detection_confidence=f_conf,
                     expected_bbox=orig_bbox,
-                    expected_centroid=orig_exp_centroid,
-                    detected_centroid=None,
-                    local_displacement_px=None,
-                    normalized_displacement=None,
+                    expected_centroid=orig_exp_c,
+                    detected_centroid=det_c_orig,
+                    local_displacement_px=disp_px,
                     visibility=vis,
-                    diagnostic_explanation=f"Region not reliably observable ({vis.notes}).",
+                    diagnostic_explanation=f_msg,
                 )
             )
-            continue
 
-        params = fparams.get(comp.family, fparams[ComponentFamily.UNKNOWN])
-        signals, (dx_w, dy_w) = _local_search_and_score(
-            warped_geom=geom,
-            warped_cad_gray=warped_cad_clahe,
-            warped_cad_sobel=warped_cad_sobel,
-            warped_cad_edges=warped_cad_edges,
-            real_gray=real_work_clahe,
-            real_sobel=real_work_sobel,
-            real_edges=real_work_edges,
-            family_params=params,
-            reg_status=registration.status,
-            cfg=cfg,
-        )
-
-        det_centroid_orig = (
-            (geom.expected_centroid[0] + dx_w) * inv_s,
-            (geom.expected_centroid[1] + dy_w) * inv_s,
-        )
-        disp_px, norm_disp = compute_local_displacement(orig_exp_centroid, det_centroid_orig, orig_bbox)
-
-        # 3-State Decision Logic
-        present_thresh = cfg.present_threshold
-        if registration.status == RegistrationStatus.LOW_CONFIDENCE:
-            present_thresh += cfg.low_conf_reg_present_margin
-
-        ambiguous_match = signals.competing_peak_ratio >= cfg.competing_peak_ratio_threshold
-        conflicting = signals.signal_spread >= cfg.conflict_spread_threshold
-
-        if signals.fused_score >= present_thresh and not (ambiguous_match and signals.fused_score < present_thresh + 0.10):
-            status = ComponentStatus.PRESENT
-            explanation = (
-                f"PRESENT (fused={signals.fused_score:.2f} >= {present_thresh:.2f}): "
-                f"NCC={signals.grad_ncc:.2f}, Edge={signals.edge_support:.2f}, "
-                f"HOG={signals.hog_similarity:.2f}, Cnt={signals.local_contrast:.2f}."
-            )
-            det_c_out: Optional[Tuple[float, float]] = det_centroid_orig
-        elif (
-            registration.status == RegistrationStatus.SUCCESS
-            and signals.fused_score <= cfg.missing_threshold
-            and signals.edge_support <= cfg.missing_max_edge_support
-            and signals.local_contrast <= cfg.missing_max_contrast
-        ):
-            status = ComponentStatus.MISSING
-            explanation = (
-                f"MISSING (fused={signals.fused_score:.2f} <= {cfg.missing_threshold:.2f}): "
-                f"low edge ({signals.edge_support:.2f}) & structural contrast ({signals.local_contrast:.2f})."
-            )
-            det_c_out = None
-            disp_px, norm_disp = None, None
-        else:
-            status = ComponentStatus.UNCERTAIN
-            why_parts: List[str] = [f"fused={signals.fused_score:.2f}"]
-            if registration.status == RegistrationStatus.LOW_CONFIDENCE:
-                why_parts.append("low_reg_conf")
-            if ambiguous_match:
-                why_parts.append(f"competing_peak={signals.competing_peak_ratio:.2f}")
-            if conflicting:
-                why_parts.append(f"signal_spread={signals.signal_spread:.2f}")
-            explanation = "UNCERTAIN (" + ", ".join(why_parts) + ")."
-            det_c_out = det_centroid_orig
-
-        det_conf = float(np.clip(signals.fused_score * vis.observability_score, 0.0, 1.0))
-        if status == ComponentStatus.MISSING:
-            # Confidence in absence increases as fused evidence drops toward 0
-            det_conf = float(np.clip((1.0 - signals.fused_score) * vis.observability_score, 0.0, 1.0))
+        (
+            comp_status,
+            agg_signals,
+            comp_conf,
+            comp_bbox,
+            comp_exp_c,
+            comp_det_c,
+            comp_disp,
+            comp_norm_disp,
+            comp_vis,
+            comp_msg,
+        ) = _aggregate_fragment_results(frag_results, cfg)
 
         results.append(
             ComponentInspectionResult(
@@ -752,16 +969,17 @@ def verify_components(
                 stencil_value=comp.stencil_value,
                 family=comp.family,
                 connected_components=comp.connected_components,
-                status=status,
-                signals=signals,
-                detection_confidence=det_conf,
-                expected_bbox=orig_bbox,
-                expected_centroid=orig_exp_centroid,
-                detected_centroid=det_c_out,
-                local_displacement_px=disp_px,
-                normalized_displacement=norm_disp,
-                visibility=vis,
-                diagnostic_explanation=explanation,
+                status=comp_status,
+                signals=agg_signals,
+                detection_confidence=comp_conf,
+                expected_bbox=comp_bbox,
+                expected_centroid=comp_exp_c,
+                detected_centroid=comp_det_c,
+                local_displacement_px=comp_disp,
+                normalized_displacement=comp_norm_disp,
+                visibility=comp_vis,
+                diagnostic_explanation=comp_msg,
+                fragments=frag_results,
             )
         )
 

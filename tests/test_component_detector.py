@@ -252,3 +252,88 @@ def test_empty_fragmented_unmapped_and_multi_schema(tmp_path: Path) -> None:
     assert by_id[9].status == ComponentStatus.MASK_ANOMALY
     assert by_id[2].connected_components >= 2
     assert summary.mask_anomalies == 1
+
+
+def test_multi_fragment_all_present_and_tiny_noise(tmp_path: Path) -> None:
+    """Multiple significant fragments all present -> PRESENT; tiny 4px noise speck ignored."""
+    cad, mask = _draw_bolt_assembly()
+    # Add a second significant fragment for stencil #2 (around (200, 100)) and a 2x2 noise speck
+    cv2.circle(cad, (200, 90), 20, (90, 95, 100), -1)
+    cv2.circle(cad, (200, 90), 20, (25, 25, 25), 2)
+    cv2.circle(mask, (200, 90), 20, 2, -1)
+    mask[50:52, 50:52] = 2  # 4px noise speck (< 12px min_fragment_area_px)
+
+    manifest = _build_manifest(
+        tmp_path,
+        mask,
+        [
+            {"NodeId": 0, "Name": "plate", "StencilValue": 1},
+            {"NodeId": 0, "Name": "split_nut", "StencilValue": 2},
+            {"NodeId": 0, "Name": "M10_nuts_2", "StencilValue": 3},
+        ],
+    )
+    summary = verify_components(manifest, cad, cad.copy(), _make_reg())
+    by_id = {c.stencil_value: c for c in summary.components}
+    split_comp = by_id[2]
+    assert split_comp.status == ComponentStatus.PRESENT
+    assert len(split_comp.fragments) == 2  # 4px noise speck filtered out
+
+
+def test_one_missing_fragment_in_multi_fragment_component(tmp_path: Path) -> None:
+    """One major fragment missing out of two equal fragments triggers UNCERTAIN disagreement."""
+    cad, mask = _draw_bolt_assembly()
+    cv2.circle(cad, (200, 90), 26, (90, 95, 100), -1)
+    cv2.circle(cad, (200, 90), 26, (25, 25, 25), 2)
+    cv2.circle(mask, (200, 90), 26, 2, -1)
+
+    real = cad.copy()
+    # Erase the second fragment at (200, 90)
+    cv2.circle(real, (200, 90), 30, (130, 135, 140), -1)
+
+    manifest = _build_manifest(
+        tmp_path,
+        mask,
+        [
+            {"NodeId": 0, "Name": "plate", "StencilValue": 1},
+            {"NodeId": 0, "Name": "split_nut", "StencilValue": 2},
+            {"NodeId": 0, "Name": "M10_nuts_2", "StencilValue": 3},
+        ],
+    )
+    summary = verify_components(manifest, cad, real, _make_reg())
+    split_comp = [c for c in summary.components if c.stencil_value == 2][0]
+    assert split_comp.status == ComponentStatus.UNCERTAIN
+    frag_statuses = {f.status for f in split_comp.fragments}
+    assert ComponentStatus.PRESENT in frag_statuses
+    assert ComponentStatus.MISSING in frag_statuses
+
+
+def test_empty_mounting_hole_vs_actual_bolt(tmp_path: Path) -> None:
+    """Empty dark mounting hole with circular rim is classified MISSING, while actual bolt is PRESENT."""
+    cad, mask = _draw_bolt_assembly()
+    # Add hex-like interior facets to Bolt 1 (#2) and Bolt 2 (#3) in CAD
+    for cx in (120, 280):
+        cv2.circle(cad, (cx, 150), 10, (195, 195, 195), -1)
+        cv2.line(cad, (cx - 14, 150), (cx + 14, 150), (30, 30, 30), 2)
+        cv2.line(cad, (cx, 136), (cx, 164), (30, 30, 30), 2)
+
+    real = cad.copy()
+    # Replace Bolt 2 (#3) with an empty mounting hole (r=24): circular rim + flat darker core
+    cv2.circle(real, (280, 150), 28, (130, 135, 140), -1)
+    cv2.circle(real, (280, 150), 24, (95, 98, 102), -1)
+    cv2.circle(real, (280, 150), 24, (80, 82, 85), 1)
+
+    manifest = _build_manifest(
+        tmp_path,
+        mask,
+        [
+            {"NodeId": 0, "Name": "plate", "StencilValue": 1},
+            {"NodeId": 0, "Name": "Bolts_M8_1", "StencilValue": 2},
+            {"NodeId": 0, "Name": "Bolts_M8_2", "StencilValue": 3},
+        ],
+    )
+    summary = verify_components(manifest, cad, real, _make_reg())
+    by_id = {c.stencil_value: c for c in summary.components}
+    assert by_id[2].status == ComponentStatus.PRESENT
+    assert by_id[3].status == ComponentStatus.MISSING
+    assert by_id[3].signals.grad_ncc < 0.25
+
