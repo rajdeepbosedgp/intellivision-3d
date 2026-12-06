@@ -46,10 +46,27 @@ INTELLIVISION 3D compares physical manufactured assemblies against their digital
 
 ## 4. Dataset Structure
 
-The system dynamically discovers datasets without hardcoding filenames, component names, or stencil IDs:
+The original assignment datasets (`Dataset1` and `TestCase2`) are **included directly in this repository** (no Git LFS or external download required) and are dynamically discovered without hardcoding filenames, component names, or stencil IDs:
 
-- **Dataset 1** (`d:\INTELLIVISION-3D\`): `FG_00.png` (CAD), `Mask_00_00.bmp` (`3024 × 4032`), `0000.json` (32 entries: 29 valid, 3 `EMPTY_MASK` anomalies `#29–#31`), and 4 physical photographs (`BG_00.png`, `BG_00_TestImage.png`, `BG_00_TestImage2.png`, `BG_00_TestImage3.png`).
-- **TestCase2** (`TestCase2-20261206T133343Z-1-001\TestCase2\`): `FG_00.png` (CAD), `Mask_00_00.bmp` (`2176 × 2902`), `0000.json` (32 entries: 22 valid, 10 `EMPTY_MASK` anomalies, 2 `FRAGMENTED_MASK`), and `BG_00.png`.
+```text
+INTELLIVISION-3D/
+├── 0000.json                              # Dataset1 part-to-stencil mapping (32 entries)
+├── FG_00.png                              # Dataset1 CAD reference render
+├── Mask_00_00.bmp                         # Dataset1 segmentation mask (3024 x 4032)
+├── BG_00.png                              # Dataset1 physical reference photo
+├── BG_00_TestImage.png                    # Dataset1 test photo (missing top-right fastener)
+├── BG_00_TestImage2.png                   # Dataset1 test photo 2
+├── BG_00_TestImage3.png                   # Dataset1 test photo 3
+└── TestCase2-20261206T133343Z-1-001/
+    └── TestCase2/
+        ├── 0000.json                      # TestCase2 part-to-stencil mapping (32 entries)
+        ├── FG_00.png                      # TestCase2 CAD reference render
+        ├── Mask_00_00.bmp                 # TestCase2 segmentation mask (2176 x 2902)
+        └── BG_00.png                      # TestCase2 physical photo
+```
+
+- **Dataset 1**: 32 mapped entries — 29 valid masks, 3 `EMPTY_MASK` anomalies (`#29–#31`).
+- **TestCase2**: 32 mapped entries — 22 valid masks, 10 `EMPTY_MASK` anomalies, 2 `FRAGMENTED_MASK` entries.
 
 ---
 
@@ -58,15 +75,14 @@ The system dynamically discovers datasets without hardcoding filenames, componen
 ### Prerequisites
 - Python **3.12.10**
 - Windows / Linux environment
+- Standard `git clone` (no Git LFS required)
 
-### Setup
+### Setup & Launch
 ```powershell
+git clone <repository-url>
+cd INTELLIVISION-3D
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-### Launch the Streamlit Application
-```powershell
 .\.venv\Scripts\python.exe -m streamlit run app/main.py
 ```
 
