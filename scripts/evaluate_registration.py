@@ -67,18 +67,16 @@ def evaluate_all(workspace_root: Path = WORKSPACE_ROOT, out_dir: Path = REGISTRA
     md_lines = [
         f"# {PROJECT_NAME} — Phase 2 Registration Evaluation Report",
         "",
-        "| Dataset | Real Image | Status | Algorithm | Keypoints (CAD/Real) | Good Matches | Inliers (Ratio) | Median Reproj | Edge Overlap | Spatial Cov | ECC Corr | Confidence | Runtime |",
-        "| :--- | :--- | :--- | :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Dataset | Real Image | Status | Algorithm | CAD->Real | Real->CAD | Sym Edge Ov | Clipping | ECC Corr | Confidence | Runtime |",
+        "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in records:
-        reproj = f"{r['median_reproj_error']:.2f}px" if r["median_reproj_error"] is not None else "N/A"
         ecc = f"{r['ecc_correlation']:.3f}" if r["ecc_correlation"] is not None else "N/A"
         md_lines.append(
             f"| {r['dataset']} | {r['real_image']} | **{r['status']}** | `{r['algorithm_used']}` | "
-            f"{r['cad_keypoints']} / {r['real_keypoints']} | {r['good_matches']} | "
-            f"{r['inlier_count']} ({r['inlier_ratio']:.2f}) | {reproj} | "
-            f"{r['edge_overlap']:.3f} | {r['spatial_coverage']:.2f} | {ecc} | "
-            f"{r['alignment_confidence']:.3f} | {r['runtime_sec']:.2f}s |"
+            f"{r['cad_to_real_support']:.3f} | {r['real_to_cad_support']:.3f} | "
+            f"{r['symmetric_edge_overlap']:.3f} | {r['boundary_clipping_ratio']:.3f} | "
+            f"{ecc} | {r['alignment_confidence']:.3f} | {r['runtime_sec']:.2f}s |"
         )
     (out_dir / "registration_report.md").write_text("\n".join(md_lines), encoding="utf-8")
     return report

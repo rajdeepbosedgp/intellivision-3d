@@ -26,6 +26,17 @@ class HomographyValidation:
     area_ratio: float = 0.0
 
 
+@dataclass
+class EdgeSupportMetrics:
+    """Bidirectional edge support and projection completeness metrics."""
+
+    cad_to_real_support: float
+    real_to_cad_support: float
+    symmetric_edge_overlap: float
+    projection_in_bounds_ratio: float
+    boundary_clipping_ratio: float
+
+
 def validate_homography(
     H: Optional[np.ndarray],
     src_shape: Tuple[int, int],
@@ -73,13 +84,10 @@ def validate_homography(
     if aspect > config.max_aspect_distortion:
         reasons.append(f"ASPECT_DISTORTION_HIGH({aspect:.2f})")
     if cond > config.max_condition_number and cond > 1e6:
-        # Note: unnormalized pixel homographies naturally have large cond due to translation;
-        # check extreme conditioning only as a hard blow-up guard, while aspect guards A.
         reasons.append(f"EXTREME_CONDITION_NUMBER({cond:.1e})")
     if persp > config.max_perspective_norm:
         reasons.append(f"EXTREME_PERSPECTIVE({persp:.5f})")
 
-    # Check warped quadrilateral convexity and area ratio
     h_s, w_s = src_shape
     if src_roi_bbox is not None:
         rx, ry, rw, rh = src_roi_bbox
@@ -110,7 +118,6 @@ def validate_homography(
         if area_ratio < min_ar or area_ratio > max_ar:
             reasons.append(f"AREA_RATIO_OUT_OF_BOUNDS({area_ratio:.2f})")
 
-        # Ensure projected quad stays reasonably near destination frame
         h_d, w_d = dst_shape
         if (
             warped[:, 0].max() < 0
@@ -178,6 +185,109 @@ def compute_spatial_coverage(
     return float(occupied) / float(grid_rows * grid_cols)
 
 
+def compute_projection_completeness(
+    H: np.ndarray,
+    src_shape: Tuple[int, int],
+    dst_shape: Tuple[int, int],
+    fg_mask: Optional[np.ndarray] = None,
+) -> Tuple[float, float]:
+    """Compute (in_bounds_ratio, boundary_clipping_ratio) for warped CAD foreground."""
+    if H is None:
+        return 0.0, 1.0
+
+    h_s, w_s = src_shape
+    h_d, w_d = dst_shape
+    if fg_mask is not None and np.count_nonzero(fg_mask) > 0:
+        ys, xs = np.nonzero(fg_mask)
+        # Subsample for speed on large masks while preserving exact coverage estimate
+        step = max(1, len(xs) // 4000)
+        pts = np.column_stack([xs[::step], ys[::step]]).astype(np.float32).reshape(-1, 1, 2)
+    else:
+        xs = np.linspace(0, w_s - 1, 20, dtype=np.float32)
+        ys = np.linspace(0, h_s - 1, 20, dtype=np.float32)
+        gx, gy = np.meshgrid(xs, ys)
+        pts = np.column_stack([gx.ravel(), gy.ravel()]).reshape(-1, 1, 2)
+
+    warped = cv2.perspectiveTransform(pts, H).reshape(-1, 2)
+    if len(warped) == 0 or not np.all(np.isfinite(warped)):
+        return 0.0, 1.0
+
+    in_bounds = (
+        (warped[:, 0] >= 0)
+        & (warped[:, 0] < w_d)
+        & (warped[:, 1] >= 0)
+        & (warped[:, 1] < h_d)
+    )
+    in_bounds_ratio = float(np.mean(in_bounds))
+    return in_bounds_ratio, 1.0 - in_bounds_ratio
+
+
+def compute_bidirectional_edge_support(
+    cad_edges: np.ndarray,
+    real_edges: np.ndarray,
+    H: np.ndarray,
+    fg_mask: Optional[np.ndarray] = None,
+    dilation_px: int = 4,
+) -> EdgeSupportMetrics:
+    """Compute CAD->Real, Real->CAD, symmetric F1 edge overlap, and clipping ratios."""
+    if H is None or cad_edges.size == 0 or real_edges.size == 0:
+        return EdgeSupportMetrics(0.0, 0.0, 0.0, 0.0, 1.0)
+
+    h_s, w_s = cad_edges.shape[:2]
+    h_d, w_d = real_edges.shape[:2]
+
+    in_bounds_ratio, clipping_ratio = compute_projection_completeness(
+        H, (h_s, w_s), (h_d, w_d), fg_mask=fg_mask
+    )
+
+    masked_cad = (
+        cv2.bitwise_and(cad_edges, cad_edges, mask=fg_mask)
+        if fg_mask is not None
+        else cad_edges
+    )
+    warped_cad_edges = cv2.warpPerspective(
+        masked_cad, H, (w_d, h_d), flags=cv2.INTER_NEAREST
+    )
+    cad_edge_pixels = warped_cad_edges > 0
+    total_cad_edges = int(np.count_nonzero(cad_edge_pixels))
+    if total_cad_edges < 20:
+        return EdgeSupportMetrics(0.0, 0.0, 0.0, in_bounds_ratio, clipping_ratio)
+
+    k = max(3, dilation_px * 2 + 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+
+    real_edge_pixels = real_edges > 0
+    dilated_real = cv2.dilate(real_edge_pixels.astype(np.uint8), kernel) > 0
+    cad_to_real = float(np.count_nonzero(cad_edge_pixels & dilated_real)) / float(total_cad_edges)
+
+    # Real->CAD support evaluated inside the warped CAD foreground ROI
+    if fg_mask is not None:
+        warped_fg = cv2.warpPerspective(fg_mask, H, (w_d, h_d), flags=cv2.INTER_NEAREST) > 0
+    else:
+        warped_fg = np.ones((h_d, w_d), dtype=bool)
+
+    real_in_roi = real_edge_pixels & warped_fg
+    total_real_in_roi = int(np.count_nonzero(real_in_roi))
+    if total_real_in_roi < 20:
+        real_to_cad = 0.0
+    else:
+        dilated_cad = cv2.dilate(cad_edge_pixels.astype(np.uint8), kernel) > 0
+        real_to_cad = float(np.count_nonzero(real_in_roi & dilated_cad)) / float(total_real_in_roi)
+
+    if cad_to_real + real_to_cad > 1e-6:
+        sym = (2.0 * cad_to_real * real_to_cad) / (cad_to_real + real_to_cad)
+    else:
+        sym = 0.0
+
+    return EdgeSupportMetrics(
+        cad_to_real_support=cad_to_real,
+        real_to_cad_support=real_to_cad,
+        symmetric_edge_overlap=sym,
+        projection_in_bounds_ratio=in_bounds_ratio,
+        boundary_clipping_ratio=clipping_ratio,
+    )
+
+
 def compute_edge_overlap(
     cad_edges: np.ndarray,
     real_edges: np.ndarray,
@@ -185,62 +295,53 @@ def compute_edge_overlap(
     fg_mask: Optional[np.ndarray] = None,
     dilation_px: int = 4,
 ) -> float:
-    """Compute fraction of warped CAD foreground edges supported by real image edges."""
-    if H is None or cad_edges.size == 0 or real_edges.size == 0:
-        return 0.0
-
-    h_d, w_d = real_edges.shape[:2]
-    masked_cad = cv2.bitwise_and(cad_edges, cad_edges, mask=fg_mask) if fg_mask is not None else cad_edges
-
-    warped_cad_edges = cv2.warpPerspective(
-        masked_cad, H, (w_d, h_d), flags=cv2.INTER_NEAREST
-    )
-    cad_edge_pixels = warped_cad_edges > 0
-    total_cad_edges = int(np.count_nonzero(cad_edge_pixels))
-    if total_cad_edges < 20:
-        return 0.0
-
-    k = max(3, dilation_px * 2 + 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-    dilated_real = cv2.dilate((real_edges > 0).astype(np.uint8), kernel)
-
-    supported = int(np.count_nonzero(cad_edge_pixels & (dilated_real > 0)))
-    return float(supported) / float(total_cad_edges)
+    """Backward-compatible wrapper returning CAD-to-Real edge support."""
+    return compute_bidirectional_edge_support(
+        cad_edges, real_edges, H, fg_mask=fg_mask, dilation_px=dilation_px
+    ).cad_to_real_support
 
 
 def compute_alignment_confidence(
     inlier_ratio: float,
-    edge_overlap: float,
+    edge_metrics: EdgeSupportMetrics,
     spatial_coverage: float,
     median_reproj_error: Optional[float],
     ecc_correlation: Optional[float],
     max_reproj_thresh: float = 5.0,
+    saturation_ref: float = 0.80,
 ) -> float:
     """Compute an evidence-based alignment score in [0.0, 1.0].
 
     Note: This is a deterministic heuristic score reflecting measured geometric
-    correspondence and edge support, not a calibrated statistical probability.
+    correspondence, bidirectional edge support, and projection completeness —
+    not a calibrated statistical probability.
     """
-    reproj_score = 0.0
-    if median_reproj_error is not None and np.isfinite(median_reproj_error):
-        reproj_score = float(np.clip(1.0 - (median_reproj_error / max(1.0, max_reproj_thresh * 1.5)), 0.0, 1.0))
-
+    ref = max(0.30, saturation_ref)
+    cad_edge_norm = float(np.clip(edge_metrics.cad_to_real_support / ref, 0.0, 1.0))
+    sym_edge_norm = float(np.clip(edge_metrics.symmetric_edge_overlap / ref, 0.0, 1.0))
     ecc_score = float(np.clip(ecc_correlation, 0.0, 1.0)) if ecc_correlation is not None else 0.0
+    completeness = float(np.clip(edge_metrics.projection_in_bounds_ratio, 0.0, 1.0))
 
     if median_reproj_error is not None:
-        # Feature-based registration: weight geometric + edge + coverage + ECC
-        score = (
-            0.35 * float(np.clip(edge_overlap / 0.55, 0.0, 1.0))
+        reproj_score = (
+            float(np.clip(1.0 - (median_reproj_error / max(1.0, max_reproj_thresh * 1.5)), 0.0, 1.0))
+            if np.isfinite(median_reproj_error)
+            else 0.0
+        )
+        raw = (
+            0.25 * sym_edge_norm
+            + 0.15 * cad_edge_norm
             + 0.25 * float(np.clip(inlier_ratio / 0.65, 0.0, 1.0))
-            + 0.20 * float(np.clip(spatial_coverage / 0.65, 0.0, 1.0))
+            + 0.15 * float(np.clip(spatial_coverage / 0.65, 0.0, 1.0))
             + 0.15 * reproj_score
             + 0.05 * ecc_score
         )
     else:
-        # Silhouette/ECC fallback: edge overlap & ECC correlation carry the evidence
-        score = (
-            0.65 * float(np.clip(edge_overlap / 0.50, 0.0, 1.0))
-            + 0.35 * ecc_score
+        # Silhouette/ECC fallback: require strong symmetric edge support AND ECC correlation
+        raw = (
+            0.40 * sym_edge_norm
+            + 0.20 * cad_edge_norm
+            + 0.40 * ecc_score
         )
 
-    return float(np.clip(score, 0.0, 1.0))
+    return float(np.clip(raw * completeness, 0.0, 1.0))

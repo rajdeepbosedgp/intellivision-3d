@@ -16,7 +16,13 @@ from engine.image_preprocessor import (
     preprocess_image,
 )
 from engine.registration import register_cad_to_real
-from engine.registration_metrics import validate_homography
+from engine.registration_metrics import (
+    EdgeSupportMetrics,
+    compute_alignment_confidence,
+    compute_bidirectional_edge_support,
+    compute_projection_completeness,
+    validate_homography,
+)
 
 
 def _make_textured_assembly(h: int = 360, w: int = 480, seed: int = 42) -> tuple[np.ndarray, np.ndarray]:
@@ -188,3 +194,97 @@ def test_grayscale_and_bgra_inputs_supported() -> None:
 
     res = register_cad_to_real(cad_bgra, real_gray, cad_mask=mask)
     assert res.status == RegistrationStatus.SUCCESS
+
+
+def test_partial_corner_match_does_not_beat_full_assembly() -> None:
+    """Silhouette fallback must prefer genuine ~1.0x full assembly over a shrunk 0.75x partial match."""
+    h, w = 360, 480
+    cad = np.full((h, w, 3), 240, dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    # Outer box + inner symmetric plate (resembling TestCase2 geometry)
+    cv2.rectangle(cad, (80, 50), (400, 310), (120, 125, 130), -1)
+    cv2.rectangle(cad, (80, 50), (400, 310), (40, 40, 40), 3)
+    cv2.rectangle(cad, (160, 110), (320, 250), (140, 145, 150), -1)
+    cv2.rectangle(cad, (160, 110), (320, 250), (30, 30, 30), 2)
+    for bx, by in [(180, 130), (300, 130), (180, 230), (300, 230)]:
+        cv2.circle(cad, (bx, by), 10, (60, 60, 60), -1)
+    cv2.rectangle(mask, (80, 50), (400, 310), 1, -1)
+
+    # Real image has different background & slight translation, forcing silhouette fallback
+    real = np.full((h, w, 3), 195, dtype=np.uint8)
+    cv2.rectangle(real, (92, 58), (412, 318), (115, 120, 125), -1)
+    cv2.rectangle(real, (92, 58), (412, 318), (35, 35, 35), 3)
+    cv2.rectangle(real, (172, 118), (332, 258), (135, 140, 145), -1)
+    cv2.rectangle(real, (172, 118), (332, 258), (25, 25, 25), 2)
+    for bx, by in [(192, 138), (312, 138), (192, 238), (312, 238)]:
+        cv2.circle(real, (bx, by), 10, (55, 55, 55), -1)
+
+    res = register_cad_to_real(cad, real, cad_mask=mask)
+    assert res.homography is not None
+    _, s, _ = np.linalg.svd(res.homography[:2, :2])
+    assert 0.90 <= s[0] <= 1.10
+    assert 0.90 <= s[1] <= 1.10
+    assert res.status == RegistrationStatus.SUCCESS
+
+
+def test_weak_ecc_correlation_prevents_fallback_success() -> None:
+    """Weak ECC correlation (e.g. 0.27) on fallback must not be classified as SUCCESS."""
+    cad, mask = _make_textured_assembly()
+    # Force fallback by disabling SIFT matches via patched _match_and_filter and mocking weak ECC
+    with patch("engine.registration._match_and_filter", return_value=[]):
+        with patch(
+            "engine.registration._silhouette_fallback_registration",
+            return_value=(
+                np.eye(3, dtype=np.float64),
+                True,
+                0.27,
+                EdgeSupportMetrics(0.45, 0.45, 0.45, 1.0, 0.0),
+            ),
+        ):
+            res = register_cad_to_real(cad, cad.copy(), cad_mask=mask)
+
+    assert res.status != RegistrationStatus.SUCCESS
+    assert res.status in (RegistrationStatus.LOW_CONFIDENCE, RegistrationStatus.FAILED)
+
+
+def test_asymmetric_edge_support_and_boundary_clipping() -> None:
+    """Bidirectional edge metrics detect asymmetric clutter and boundary clipping."""
+    cad_edges = np.zeros((200, 200), dtype=np.uint8)
+    cv2.rectangle(cad_edges, (40, 40), (160, 160), 255, 2)
+    fg_mask = np.zeros((200, 200), dtype=np.uint8)
+    cv2.rectangle(fg_mask, (40, 40), (160, 160), 255, -1)
+
+    # Real edges have the box PLUS heavy interior clutter -> asymmetric real->cad drops
+    real_clutter = cad_edges.copy()
+    for y in range(55, 150, 8):
+        cv2.line(real_clutter, (50, y), (150, y), 255, 1)
+
+    m_asym = compute_bidirectional_edge_support(cad_edges, real_clutter, np.eye(3), fg_mask=fg_mask)
+    assert m_asym.cad_to_real_support > 0.90
+    assert m_asym.real_to_cad_support < 0.60
+    assert m_asym.symmetric_edge_overlap < m_asym.cad_to_real_support
+
+    # Shifted homography clipping >30% of CAD foreground off the right edge
+    H_clip = np.array([[1.0, 0.0, 90.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    in_bounds, clipping = compute_projection_completeness(H_clip, (200, 200), (200, 200), fg_mask=fg_mask)
+    assert clipping > 0.30
+    assert in_bounds < 0.70
+
+    # Clipping must penalize alignment confidence
+    m_clipped = EdgeSupportMetrics(0.80, 0.80, 0.80, in_bounds, clipping)
+    m_full = EdgeSupportMetrics(0.80, 0.80, 0.80, 1.0, 0.0)
+    conf_clipped = compute_alignment_confidence(0.0, m_clipped, 0.0, None, 0.70)
+    conf_full = compute_alignment_confidence(0.0, m_full, 0.0, None, 0.70)
+    assert conf_clipped < conf_full
+
+
+def test_boundary_clipping_blocks_success_status() -> None:
+    """Registrations with >15% boundary clipping must not return SUCCESS."""
+    cad, mask = _make_textured_assembly(360, 480)
+    # Shift real image so 40% of CAD assembly is clipped off-frame
+    M = np.float32([[1, 0, 210], [0, 1, 0]])
+    real = cv2.warpAffine(cad, M, (480, 360))
+    cfg = RegistrationConfig(max_boundary_clipping_ratio=0.15)
+
+    res = register_cad_to_real(cad, real, cad_mask=mask, config=cfg)
+    assert res.status != RegistrationStatus.SUCCESS

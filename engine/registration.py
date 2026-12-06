@@ -12,9 +12,10 @@ import numpy as np
 from engine.config import PROJECT_NAME, RegistrationConfig, RegistrationStatus
 from engine.image_preprocessor import PreprocessedImage, preprocess_image
 from engine.registration_metrics import (
+    EdgeSupportMetrics,
     HomographyValidation,
     compute_alignment_confidence,
-    compute_edge_overlap,
+    compute_bidirectional_edge_support,
     compute_reprojection_errors,
     compute_spatial_coverage,
     validate_homography,
@@ -35,6 +36,11 @@ class RegistrationResult:
     inlier_ratio: float
     median_reproj_error: Optional[float]
     edge_overlap: float
+    cad_to_real_support: float
+    real_to_cad_support: float
+    symmetric_edge_overlap: float
+    projection_in_bounds_ratio: float
+    boundary_clipping_ratio: float
     spatial_coverage: float
     ecc_converged: bool
     ecc_correlation: Optional[float]
@@ -49,12 +55,20 @@ class RegistrationResult:
         d["homography"] = self.homography.tolist() if self.homography is not None else None
         if self.median_reproj_error is not None:
             d["median_reproj_error"] = round(self.median_reproj_error, 4)
-        d["inlier_ratio"] = round(self.inlier_ratio, 4)
-        d["edge_overlap"] = round(self.edge_overlap, 4)
-        d["spatial_coverage"] = round(self.spatial_coverage, 4)
+        for k in (
+            "inlier_ratio",
+            "edge_overlap",
+            "cad_to_real_support",
+            "real_to_cad_support",
+            "symmetric_edge_overlap",
+            "projection_in_bounds_ratio",
+            "boundary_clipping_ratio",
+            "spatial_coverage",
+            "alignment_confidence",
+        ):
+            d[k] = round(float(d[k]), 4)
         if self.ecc_correlation is not None:
             d["ecc_correlation"] = round(self.ecc_correlation, 4)
-        d["alignment_confidence"] = round(self.alignment_confidence, 4)
         return d
 
 
@@ -120,7 +134,6 @@ def _match_and_filter(
         if m.distance < lowe_ratio * n.distance:
             ratio_passed.append(m)
 
-    # Keep best match per unique real keypoint index to avoid duplicate-target inflation
     best_by_train: Dict[int, cv2.DMatch] = {}
     for m in ratio_passed:
         prev = best_by_train.get(m.trainIdx)
@@ -145,9 +158,9 @@ def _refine_with_ecc(
     real_prep: PreprocessedImage,
     H_init: np.ndarray,
     config: RegistrationConfig,
-) -> Tuple[np.ndarray, bool, Optional[float], float]:
-    """Attempt ECC homography refinement on Sobel/CLAHE; keep H_init if ECC degrades."""
-    baseline_overlap = compute_edge_overlap(
+) -> Tuple[np.ndarray, bool, Optional[float], EdgeSupportMetrics]:
+    """2-stage ECC (Affine -> Homography) refinement; preserves H_init if ECC degrades."""
+    baseline_metrics = compute_bidirectional_edge_support(
         cad_prep.edges,
         real_prep.edges,
         H_init,
@@ -155,14 +168,8 @@ def _refine_with_ecc(
         dilation_px=config.edge_overlap_dilation_px,
     )
     if not config.enable_ecc_refinement:
-        return H_init, False, None, baseline_overlap
+        return H_init, False, None, baseline_metrics
 
-    # ECC aligns template (CAD) -> input (Real) using inverse warp convention in OpenCV:
-    # findTransformECC(templateImage, inputImage, warpMatrix) computes warp mapping template -> input
-    # when WARP_INVERSE_MAP is NOT set? Wait: OpenCV warpPerspective with H maps src -> dst,
-    # while findTransformECC(template, input, M) warps input into template coordinates unless inverted.
-    # Specifically, OpenCV ECC finds M such that input(M * x) ~= template(x), so M maps template -> input.
-    # Let's verify empirically by checking edge_overlap before and after!
     tmpl = cad_prep.sobel.astype(np.float32) / 255.0
     inp = real_prep.sobel.astype(np.float32) / 255.0
     criteria = (
@@ -173,11 +180,11 @@ def _refine_with_ecc(
     roi_bbox = _foreground_bbox(cad_prep.fg_mask)
 
     best_H = H_init
-    best_overlap = baseline_overlap
+    best_metrics = baseline_metrics
     best_cc: Optional[float] = None
     ecc_converged = False
 
-    # Stage A: Affine ECC stabilization (handles translation, scale, rotation stably)
+    # Stage A: Affine ECC stabilization
     affine_init = H_init[:2, :].astype(np.float32).copy()
     try:
         cc_aff, refined_aff = cv2.findTransformECC(
@@ -194,22 +201,22 @@ def _refine_with_ecc(
             cand_H, cad_prep.work_shape, real_prep.work_shape, config, src_roi_bbox=roi_bbox
         )
         if val_aff.is_valid:
-            ov_aff = compute_edge_overlap(
+            m_aff = compute_bidirectional_edge_support(
                 cad_prep.edges,
                 real_prep.edges,
                 cand_H,
                 fg_mask=cad_prep.fg_mask,
                 dilation_px=config.edge_overlap_dilation_px,
             )
-            if ov_aff >= best_overlap - 0.01:
+            if m_aff.symmetric_edge_overlap >= best_metrics.symmetric_edge_overlap - 0.015:
                 best_H = cand_H
-                best_overlap = ov_aff
+                best_metrics = m_aff
                 best_cc = float(cc_aff)
                 ecc_converged = True
     except cv2.error:
         pass
 
-    # Stage B: Full Homography ECC refinement (captures perspective tilt)
+    # Stage B: Full Homography ECC refinement
     warp_matrix = best_H.astype(np.float32).copy()
     try:
         cc_hom, refined_hom = cv2.findTransformECC(
@@ -230,46 +237,50 @@ def _refine_with_ecc(
             src_roi_bbox=roi_bbox,
         )
         if val_hom.is_valid:
-            new_overlap = compute_edge_overlap(
+            m_hom = compute_bidirectional_edge_support(
                 cad_prep.edges,
                 real_prep.edges,
                 refined64,
                 fg_mask=cad_prep.fg_mask,
                 dilation_px=config.edge_overlap_dilation_px,
             )
-            if new_overlap >= best_overlap - 0.005:
-                return refined64, True, float(cc_hom), new_overlap
+            if m_hom.symmetric_edge_overlap >= best_metrics.symmetric_edge_overlap - 0.005:
+                return refined64, True, float(cc_hom), m_hom
     except cv2.error:
         pass
 
-    return best_H, ecc_converged, best_cc, best_overlap
+    return best_H, ecc_converged, best_cc, best_metrics
 
 
 def _silhouette_fallback_registration(
     cad_prep: PreprocessedImage,
     real_prep: PreprocessedImage,
     config: RegistrationConfig,
-) -> Tuple[Optional[np.ndarray], bool, Optional[float], float]:
-    """Edge/silhouette-based fallback using multi-scale Sobel template + ECC."""
+) -> Tuple[Optional[np.ndarray], bool, Optional[float], EdgeSupportMetrics]:
+    """Multi-scale silhouette fallback evaluated by bidirectional edge support & ECC.
+
+    Avoids selecting a partial/shrunk scale peak based solely on TM_CCOEFF_NORMED.
+    Instead, evaluates top scale candidates with bidirectional edge support,
+    boundary completeness, and Affine ECC correlation before full refinement.
+    """
+    empty_metrics = EdgeSupportMetrics(0.0, 0.0, 0.0, 0.0, 1.0)
     if not config.enable_silhouette_fallback:
-        return None, False, None, 0.0
+        return None, False, None, empty_metrics
 
     roi_bbox = _foreground_bbox(cad_prep.fg_mask)
     if roi_bbox is None:
-        return None, False, None, 0.0
+        return None, False, None, empty_metrics
 
     rx, ry, rw, rh = roi_bbox
     if rw < 24 or rh < 24:
-        return None, False, None, 0.0
+        return None, False, None, empty_metrics
 
     cad_tmpl_sobel = cad_prep.sobel[ry : ry + rh, rx : rx + rw]
     real_sobel = real_prep.sobel
     rh_img, rw_img = real_sobel.shape[:2]
 
-    best_score = -1.0
-    best_H_init: Optional[np.ndarray] = None
-
-    for scale in (0.75, 0.85, 0.95, 1.0, 1.05, 1.15, 1.25):
+    candidates: List[Tuple[float, np.ndarray]] = []
+    for scale in (0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.0, 1.05, 1.10, 1.15, 1.20):
         tw = int(round(rw * scale))
         th = int(round(rh * scale))
         if tw < 20 or th < 20 or tw >= rw_img or th >= rh_img:
@@ -277,35 +288,101 @@ def _silhouette_fallback_registration(
         resized_tmpl = cv2.resize(cad_tmpl_sobel, (tw, th), interpolation=cv2.INTER_AREA)
         res = cv2.matchTemplate(real_sobel, resized_tmpl, cv2.TM_CCOEFF_NORMED)
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        if max_val > best_score:
-            best_score = float(max_val)
-            tx = float(max_loc[0]) - float(rx) * scale
-            ty = float(max_loc[1]) - float(ry) * scale
-            best_H_init = np.array(
-                [[scale, 0.0, tx], [0.0, scale, ty], [0.0, 0.0, 1.0]],
-                dtype=np.float64,
+        if max_val < 0.12:
+            continue
+
+        tx = float(max_loc[0]) - float(rx) * scale
+        ty = float(max_loc[1]) - float(ry) * scale
+        H_cand = np.array(
+            [[scale, 0.0, tx], [0.0, scale, ty], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        val = validate_homography(
+            H_cand,
+            cad_prep.work_shape,
+            real_prep.work_shape,
+            config,
+            src_roi_bbox=roi_bbox,
+        )
+        if not val.is_valid:
+            continue
+
+        m = compute_bidirectional_edge_support(
+            cad_prep.edges,
+            real_prep.edges,
+            H_cand,
+            fg_mask=cad_prep.fg_mask,
+            dilation_px=config.edge_overlap_dilation_px,
+        )
+        if m.boundary_clipping_ratio > config.max_boundary_clipping_ratio:
+            continue
+
+        # Pre-rank using NCC * symmetric edge support * in-bounds completeness
+        pre_score = float(max_val) * max(0.05, m.symmetric_edge_overlap) * m.projection_in_bounds_ratio
+        candidates.append((pre_score, H_cand))
+
+    if not candidates:
+        return None, False, None, empty_metrics
+
+    # Sort descending and keep up to top 4 scale-diverse candidates for ECC verification
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    top_candidates = [H_c for _, H_c in candidates[:4]]
+
+    tmpl = cad_prep.sobel.astype(np.float32) / 255.0
+    inp = real_prep.sobel.astype(np.float32) / 255.0
+    fast_criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 45, 1e-4)
+
+    best_rank = -1.0
+    best_H_init: Optional[np.ndarray] = None
+
+    for H_cand in top_candidates:
+        try:
+            cc_aff, refined_aff = cv2.findTransformECC(
+                tmpl,
+                inp,
+                H_cand[:2, :].astype(np.float32).copy(),
+                cv2.MOTION_AFFINE,
+                fast_criteria,
+                inputMask=cad_prep.fg_mask,
+                gaussFiltSize=5,
             )
+            H_aff = np.vstack([refined_aff.astype(np.float64), [0.0, 0.0, 1.0]])
+            val_aff = validate_homography(
+                H_aff, cad_prep.work_shape, real_prep.work_shape, config, src_roi_bbox=roi_bbox
+            )
+            if not val_aff.is_valid:
+                continue
+            m_aff = compute_bidirectional_edge_support(
+                cad_prep.edges,
+                real_prep.edges,
+                H_aff,
+                fg_mask=cad_prep.fg_mask,
+                dilation_px=config.edge_overlap_dilation_px,
+            )
+            rank_score = (
+                max(0.0, float(cc_aff))
+                * m_aff.symmetric_edge_overlap
+                * m_aff.projection_in_bounds_ratio
+            )
+            if rank_score > best_rank:
+                best_rank = rank_score
+                best_H_init = H_aff
+        except cv2.error:
+            continue
 
-    if best_H_init is None or best_score < 0.15:
-        return None, False, None, 0.0
+    if best_H_init is None:
+        best_H_init = top_candidates[0]
 
-    val = validate_homography(
-        best_H_init,
-        cad_prep.work_shape,
-        real_prep.work_shape,
-        config,
-        src_roi_bbox=roi_bbox,
-    )
-    if not val.is_valid:
-        return None, False, None, 0.0
-
-    refined_H, ecc_ok, ecc_cc, edge_ov = _refine_with_ecc(
+    refined_H, ecc_ok, ecc_cc, edge_metrics = _refine_with_ecc(
         cad_prep, real_prep, best_H_init, config
     )
-    if edge_ov < config.min_edge_overlap_low_conf:
-        return None, ecc_ok, ecc_cc, edge_ov
+    if (
+        edge_metrics.symmetric_edge_overlap < config.min_symmetric_edge_overlap_low_conf
+        and edge_metrics.cad_to_real_support < config.min_edge_overlap_low_conf
+    ):
+        return None, ecc_ok, ecc_cc, edge_metrics
 
-    return refined_H, ecc_ok, ecc_cc, edge_ov
+    return refined_H, ecc_ok, ecc_cc, edge_metrics
 
 
 def _save_visual_artifacts(
@@ -323,7 +400,6 @@ def _save_visual_artifacts(
     output_dir.mkdir(parents=True, exist_ok=True)
     artifacts: Dict[str, str] = {}
 
-    # 1. Feature matches visualization
     matches_path = output_dir / "feature_matches.png"
     if len(good_matches) > 0 and len(kps_cad) > 0 and len(kps_real) > 0:
         inlier_flags = (
@@ -363,12 +439,10 @@ def _save_visual_artifacts(
         warped_fg = np.zeros((h_r, w_r), dtype=np.uint8)
         warped_edges = np.zeros((h_r, w_r), dtype=np.uint8)
 
-    # 2. Registered CAD image
     reg_path = output_dir / "registered_cad.png"
     cv2.imwrite(str(reg_path), warped_cad)
     artifacts["registered_cad"] = str(reg_path)
 
-    # 3. Side-by-side comparison (CAD | Real | Registered CAD)
     cad_resized = cv2.resize(cad_prep.work_bgr, (w_r, h_r), interpolation=cv2.INTER_AREA)
     sbs = np.hstack([cad_resized, real_prep.work_bgr, warped_cad])
     for idx, title in enumerate(["CAD Reference", "Real Assembly", "Registered CAD"]):
@@ -386,7 +460,6 @@ def _save_visual_artifacts(
     cv2.imwrite(str(sbs_path), sbs)
     artifacts["side_by_side"] = str(sbs_path)
 
-    # 4. Alpha-blended overlay
     alpha_img = real_prep.work_bgr.copy()
     fg_bool = warped_fg > 0
     if np.any(fg_bool):
@@ -397,9 +470,7 @@ def _save_visual_artifacts(
     cv2.imwrite(str(alpha_path), alpha_img)
     artifacts["alpha_overlay"] = str(alpha_path)
 
-    # 5. Diagnostic summary image (edge overlap + metrics banner)
     diag = real_prep.work_bgr.copy()
-    # Real edges in subtle blue, matched CAD edges in green, unmatched CAD edges in magenta
     k = max(3, 4 * 2 + 1)
     dil_real = cv2.dilate((real_prep.edges > 0).astype(np.uint8), np.ones((k, k), np.uint8)) > 0
     cad_e = warped_edges > 0
@@ -426,16 +497,15 @@ def _save_visual_artifacts(
         2,
         cv2.LINE_AA,
     )
-    reproj_str = f"{result.median_reproj_error:.2f}px" if result.median_reproj_error is not None else "N/A"
     ecc_str = f"{result.ecc_correlation:.3f}" if result.ecc_correlation is not None else "N/A"
     cv2.putText(
         canvas,
-        f"Inliers: {result.inlier_count}/{result.good_matches} ({result.inlier_ratio:.2f}) | "
-        f"Reproj: {reproj_str} | EdgeOv: {result.edge_overlap:.2f} | "
-        f"Cov: {result.spatial_coverage:.2f} | ECC: {ecc_str} | Conf: {result.alignment_confidence:.2f}",
+        f"CAD->Real: {result.cad_to_real_support:.2f} | Real->CAD: {result.real_to_cad_support:.2f} | "
+        f"SymOv: {result.symmetric_edge_overlap:.2f} | Clip: {result.boundary_clipping_ratio:.2f} | "
+        f"ECC: {ecc_str} | Conf: {result.alignment_confidence:.2f}",
         (16, 64),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.52,
+        0.50,
         (225, 230, 235),
         1,
         cv2.LINE_AA,
@@ -464,19 +534,7 @@ def register_cad_to_real(
     config: Optional[RegistrationConfig] = None,
     output_dir: Optional[Path] = None,
 ) -> RegistrationResult:
-    """Register a CAD reference image to a physical assembly photograph.
-
-    Args:
-        cad_image: Original CAD image (Gray/BGR/BGRA).
-        real_image: Original physical photograph (Gray/BGR/BGRA).
-        cad_mask: Optional CAD segmentation mask (2D or single-active-channel BGR).
-        config: Optional RegistrationConfig; uses defaults if omitted.
-        output_dir: If provided, writes diagnostic and overlay PNGs to this directory.
-
-    Returns:
-        RegistrationResult with original-resolution homography (if valid), status,
-        diagnostic metrics, and generated artifact paths.
-    """
+    """Register a CAD reference image to a physical assembly photograph."""
     cfg = config or RegistrationConfig()
     cad_prep = preprocess_image(cad_image, config=cfg, mask=cad_mask)
     real_prep = preprocess_image(real_image, config=cfg, mask=None)
@@ -492,10 +550,11 @@ def register_cad_to_real(
     inlier_ratio = 0.0
     median_reproj: Optional[float] = None
     spatial_cov = 0.0
-    edge_ov = 0.0
+    edge_metrics = EdgeSupportMetrics(0.0, 0.0, 0.0, 0.0, 1.0)
     ecc_ok = False
     ecc_cc: Optional[float] = None
     algorithm_used = "NONE"
+    used_fallback = False
     reasons: List[str] = []
 
     if len(good_matches) >= cfg.min_good_matches:
@@ -530,7 +589,7 @@ def register_cad_to_real(
                 and inlier_ratio >= cfg.min_inlier_ratio
                 and median_reproj <= cfg.max_median_reproj_error
             ):
-                H_work, ecc_ok, ecc_cc, edge_ov = _refine_with_ecc(
+                H_work, ecc_ok, ecc_cc, edge_metrics = _refine_with_ecc(
                     cad_prep, real_prep, H_cand, cfg
                 )
                 inlier_mask = mask_cand
@@ -549,18 +608,18 @@ def register_cad_to_real(
     else:
         reasons.append(f"INSUFFICIENT_MATCHES({len(good_matches)}<{cfg.min_good_matches})")
 
-    # Fallback if primary feature registration did not yield a valid H_work
     if H_work is None:
-        fb_H, fb_ecc_ok, fb_ecc_cc, fb_edge_ov = _silhouette_fallback_registration(
+        fb_H, fb_ecc_ok, fb_ecc_cc, fb_metrics = _silhouette_fallback_registration(
             cad_prep, real_prep, cfg
         )
         if fb_H is not None:
             H_work = fb_H
             ecc_ok = fb_ecc_ok
             ecc_cc = fb_ecc_cc
-            edge_ov = fb_edge_ov
+            edge_metrics = fb_metrics
             algorithm_used = "SILHOUETTE_NCC+ECC"
             median_reproj = None
+            used_fallback = True
             reasons.append("USED_SILHOUETTE_FALLBACK")
         else:
             reasons.append("SILHOUETTE_FALLBACK_INSUFFICIENT")
@@ -574,37 +633,81 @@ def register_cad_to_real(
         H_orig = _scale_homography_to_original(H_work, cad_prep, real_prep)
         confidence = compute_alignment_confidence(
             inlier_ratio=inlier_ratio,
-            edge_overlap=edge_ov,
+            edge_metrics=edge_metrics,
             spatial_coverage=spatial_cov,
             median_reproj_error=median_reproj,
             ecc_correlation=ecc_cc,
             max_reproj_thresh=cfg.magsac_reproj_thresh,
+            saturation_ref=cfg.edge_overlap_saturation_ref,
         )
 
-        if (
-            edge_ov >= cfg.min_edge_overlap_success
-            and confidence >= cfg.success_confidence_threshold
-            and (spatial_cov >= cfg.min_spatial_coverage or algorithm_used.startswith("SILHOUETTE"))
-        ):
-            status = RegistrationStatus.SUCCESS
-            explanation = (
-                f"Registration SUCCESS via {algorithm_used}: "
-                f"edge_overlap={edge_ov:.2f}, confidence={confidence:.2f}."
-            )
-        elif edge_ov >= cfg.min_edge_overlap_low_conf and confidence >= cfg.low_conf_confidence_threshold:
-            status = RegistrationStatus.LOW_CONFIDENCE
-            explanation = (
-                f"Registration LOW_CONFIDENCE via {algorithm_used}: "
-                f"edge_overlap={edge_ov:.2f}, spatial_cov={spatial_cov:.2f}, confidence={confidence:.2f}."
-            )
+        if used_fallback:
+            ecc_val = ecc_cc if ecc_cc is not None else 0.0
+            if (
+                edge_metrics.cad_to_real_support >= cfg.min_edge_overlap_success
+                and edge_metrics.symmetric_edge_overlap >= cfg.min_symmetric_edge_overlap_success
+                and edge_metrics.boundary_clipping_ratio <= cfg.max_boundary_clipping_ratio
+                and ecc_ok
+                and ecc_val >= cfg.min_fallback_ecc_success
+                and confidence >= cfg.fallback_success_confidence_threshold
+            ):
+                status = RegistrationStatus.SUCCESS
+                explanation = (
+                    f"Registration SUCCESS via {algorithm_used}: "
+                    f"sym_ov={edge_metrics.symmetric_edge_overlap:.2f}, ecc={ecc_val:.2f}, "
+                    f"conf={confidence:.2f}."
+                )
+            elif (
+                edge_metrics.symmetric_edge_overlap >= cfg.min_symmetric_edge_overlap_low_conf
+                and ecc_val >= cfg.min_fallback_ecc_low_conf
+                and confidence >= cfg.fallback_low_conf_threshold
+            ):
+                status = RegistrationStatus.LOW_CONFIDENCE
+                explanation = (
+                    f"Registration LOW_CONFIDENCE via {algorithm_used}: "
+                    f"sym_ov={edge_metrics.symmetric_edge_overlap:.2f}, ecc={ecc_val:.2f}, "
+                    f"clip={edge_metrics.boundary_clipping_ratio:.2f}, conf={confidence:.2f}."
+                )
+            else:
+                status = RegistrationStatus.FAILED
+                H_orig = None
+                H_work = None
+                explanation = (
+                    f"Registration FAILED fallback gate ({algorithm_used}): "
+                    f"sym_ov={edge_metrics.symmetric_edge_overlap:.2f}, ecc={ecc_val:.2f}, "
+                    f"conf={confidence:.2f}."
+                )
         else:
-            status = RegistrationStatus.FAILED
-            H_orig = None
-            H_work = None
-            explanation = (
-                f"Registration FAILED quality gate ({algorithm_used}): "
-                f"edge_overlap={edge_ov:.2f}, confidence={confidence:.2f}."
-            )
+            if (
+                edge_metrics.cad_to_real_support >= cfg.min_edge_overlap_success
+                and edge_metrics.symmetric_edge_overlap >= cfg.min_symmetric_edge_overlap_success
+                and edge_metrics.boundary_clipping_ratio <= cfg.max_boundary_clipping_ratio
+                and spatial_cov >= cfg.min_spatial_coverage
+                and confidence >= cfg.success_confidence_threshold
+            ):
+                status = RegistrationStatus.SUCCESS
+                explanation = (
+                    f"Registration SUCCESS via {algorithm_used}: "
+                    f"sym_ov={edge_metrics.symmetric_edge_overlap:.2f}, conf={confidence:.2f}."
+                )
+            elif (
+                edge_metrics.cad_to_real_support >= cfg.min_edge_overlap_low_conf
+                and confidence >= cfg.low_conf_confidence_threshold
+            ):
+                status = RegistrationStatus.LOW_CONFIDENCE
+                explanation = (
+                    f"Registration LOW_CONFIDENCE via {algorithm_used}: "
+                    f"sym_ov={edge_metrics.symmetric_edge_overlap:.2f}, cov={spatial_cov:.2f}, "
+                    f"conf={confidence:.2f}."
+                )
+            else:
+                status = RegistrationStatus.FAILED
+                H_orig = None
+                H_work = None
+                explanation = (
+                    f"Registration FAILED quality gate ({algorithm_used}): "
+                    f"sym_ov={edge_metrics.symmetric_edge_overlap:.2f}, conf={confidence:.2f}."
+                )
 
     result = RegistrationResult(
         homography=H_orig,
@@ -616,7 +719,12 @@ def register_cad_to_real(
         inlier_count=inlier_count,
         inlier_ratio=inlier_ratio,
         median_reproj_error=median_reproj,
-        edge_overlap=edge_ov,
+        edge_overlap=edge_metrics.cad_to_real_support,
+        cad_to_real_support=edge_metrics.cad_to_real_support,
+        real_to_cad_support=edge_metrics.real_to_cad_support,
+        symmetric_edge_overlap=edge_metrics.symmetric_edge_overlap,
+        projection_in_bounds_ratio=edge_metrics.projection_in_bounds_ratio,
+        boundary_clipping_ratio=edge_metrics.boundary_clipping_ratio,
         spatial_coverage=spatial_cov,
         ecc_converged=ecc_ok,
         ecc_correlation=ecc_cc,

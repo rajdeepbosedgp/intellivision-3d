@@ -55,17 +55,25 @@ class RegistrationConfig:
     max_perspective_norm: float = 0.0025
     min_spatial_coverage: float = 0.18
 
-    # Edge overlap & confidence thresholds
+    # Edge overlap, bidirectional support & confidence gates
     edge_overlap_dilation_px: int = 4
-    min_edge_overlap_success: float = 0.22
-    min_edge_overlap_low_conf: float = 0.10
-    success_confidence_threshold: float = 0.50
-    low_conf_confidence_threshold: float = 0.28
+    edge_overlap_saturation_ref: float = 0.80  # Avoid premature saturation at 0.50
+    min_edge_overlap_success: float = 0.45
+    min_edge_overlap_low_conf: float = 0.18
+    min_symmetric_edge_overlap_success: float = 0.40
+    min_symmetric_edge_overlap_low_conf: float = 0.20
+    max_boundary_clipping_ratio: float = 0.15
+    success_confidence_threshold: float = 0.55
+    low_conf_confidence_threshold: float = 0.30
 
-    # ECC refinement & fallback
+    # ECC refinement & fallback gates
     enable_ecc_refinement: bool = True
     ecc_iterations: int = 120
     ecc_eps: float = 1e-5
+    min_fallback_ecc_success: float = 0.42     # Reject weak local optima on fallback
+    min_fallback_ecc_low_conf: float = 0.22
+    fallback_success_confidence_threshold: float = 0.58
+    fallback_low_conf_threshold: float = 0.32
     enable_silhouette_fallback: bool = True
 
 
