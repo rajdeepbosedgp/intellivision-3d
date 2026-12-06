@@ -15,6 +15,7 @@ WORKSPACE_ROOT: Path = Path(__file__).resolve().parent.parent
 OUTPUTS_DIR: Path = WORKSPACE_ROOT / "outputs"
 FORENSICS_DIR: Path = OUTPUTS_DIR / "forensics"
 REGISTRATION_DIR: Path = OUTPUTS_DIR / "registration"
+INSPECTION_DIR: Path = OUTPUTS_DIR / "inspection"
 
 
 class RegistrationStatus(str, Enum):
@@ -75,6 +76,41 @@ class RegistrationConfig:
     fallback_success_confidence_threshold: float = 0.58
     fallback_low_conf_threshold: float = 0.32
     enable_silhouette_fallback: bool = True
+
+
+@dataclass
+class ComponentDetectionConfig:
+    """Configurable parameters for Phase 3 component-level presence verification.
+
+    Note: Decision thresholds are empirically tunable parameters, not claims of
+    calibrated statistical probability.
+    """
+
+    max_working_dim: int = 1280
+    min_search_radius_px: int = 10
+    max_search_radius_px: int = 32
+    low_conf_reg_radius_bonus_px: int = 6
+    competing_peak_ratio_threshold: float = 0.92
+
+    # Observability / visibility gates
+    min_in_bounds_fraction: float = 0.50
+    glare_v_threshold: int = 246
+    glare_s_threshold: int = 35
+    shadow_v_threshold: int = 22
+    max_glare_or_shadow_fraction: float = 0.65
+
+    # Decision thresholds (configurable)
+    present_threshold: float = 0.54
+    missing_threshold: float = 0.36
+    low_conf_reg_present_margin: float = 0.08
+    missing_max_edge_support: float = 0.35
+    missing_max_contrast: float = 0.48
+    conflict_spread_threshold: float = 0.55
+
+    # Edge & structural presence parameters
+    edge_support_dilation_px: int = 3
+    canny_low: int = 40
+    canny_high: int = 115
 
 
 class ComponentStatus(str, Enum):
