@@ -14,6 +14,59 @@ PROJECT_TAGLINE: str = "AI-Powered CAD-to-Reality Assembly Inspection System"
 WORKSPACE_ROOT: Path = Path(__file__).resolve().parent.parent
 OUTPUTS_DIR: Path = WORKSPACE_ROOT / "outputs"
 FORENSICS_DIR: Path = OUTPUTS_DIR / "forensics"
+REGISTRATION_DIR: Path = OUTPUTS_DIR / "registration"
+
+
+class RegistrationStatus(str, Enum):
+    """Status of CAD-to-Real image registration."""
+
+    SUCCESS = "SUCCESS"
+    LOW_CONFIDENCE = "LOW_CONFIDENCE"
+    FAILED = "FAILED"
+
+
+@dataclass
+class RegistrationConfig:
+    """Configurable parameters for preprocessing, feature matching, homography, and ECC."""
+
+    max_working_dim: int = 1280
+    clahe_clip_limit: float = 2.5
+    clahe_tile_grid: Tuple[int, int] = (8, 8)
+    gaussian_kernel_size: int = 5
+    cad_mask_dilation_px: int = 15
+
+    # Feature extraction (SIFT / RootSIFT)
+    sift_nfeatures: int = 4000
+    sift_contrast_threshold: float = 0.03
+    sift_edge_threshold: float = 12.0
+    use_rootsift: bool = True
+    lowe_ratio: float = 0.78
+
+    # Homography & geometric sanity gates
+    magsac_reproj_thresh: float = 5.0
+    min_good_matches: int = 12
+    min_inliers: int = 10
+    min_inlier_ratio: float = 0.20
+    max_median_reproj_error: float = 5.0
+    min_scale: float = 0.35
+    max_scale: float = 2.80
+    max_aspect_distortion: float = 1.85
+    max_condition_number: float = 80.0
+    max_perspective_norm: float = 0.0025
+    min_spatial_coverage: float = 0.18
+
+    # Edge overlap & confidence thresholds
+    edge_overlap_dilation_px: int = 4
+    min_edge_overlap_success: float = 0.22
+    min_edge_overlap_low_conf: float = 0.10
+    success_confidence_threshold: float = 0.50
+    low_conf_confidence_threshold: float = 0.28
+
+    # ECC refinement & fallback
+    enable_ecc_refinement: bool = True
+    ecc_iterations: int = 120
+    ecc_eps: float = 1e-5
+    enable_silhouette_fallback: bool = True
 
 
 class ComponentStatus(str, Enum):
